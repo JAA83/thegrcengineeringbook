@@ -16,8 +16,16 @@ What beginners should know
   structures returned by AWS APIs.
 """
 
+import os
+import sys
+
 import pandas as pd
 from datetime import datetime
+
+# Make the repository-level ``grc_utils`` package importable when this script is
+# run directly from inside the chapter directory.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from grc_utils import SEVERITY_RANK
 
 def findings_to_dataframe(findings: list[dict]) -> pd.DataFrame:
     """
@@ -95,16 +103,8 @@ def add_business_logic_columns(df: pd.DataFrame) -> pd.DataFrame:
         if "CreatedAt" in df.columns:
             df["CreatedAt"] = pd.to_datetime(df["CreatedAt"], errors='coerce')
         
-        severity_map = {
-            "INFORMATIONAL": 0,
-            "LOW": 1, 
-            "MEDIUM": 2, 
-            "HIGH": 3, 
-            "CRITICAL": 4
-        }
-        
         if "Severity" in df.columns:
-            df["SeverityLevel"] = df["Severity"].map(severity_map).fillna(0).astype(int)
+            df["SeverityLevel"] = df["Severity"].map(SEVERITY_RANK).fillna(0).astype(int)
         
         if "CreatedAt" in df.columns:
             now = pd.Timestamp.utcnow()

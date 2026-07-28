@@ -33,34 +33,27 @@ For beginners: don’t worry if ASFF looks overwhelming. The
 you only need to supply a few high-level parameters.
 """
 
-import json
 import boto3
 import datetime
 import os
+import sys
+
+# Make the repository-level ``grc_utils`` package importable when this script is
+# run directly from inside the chapter directory.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from grc_utils import GITLAB_SEVERITY_MAP, load_json_file
 
 def load_gitlab_findings(filename):
     """Load GitLab security scan results from JSON report file."""
-    try:
-        with open(filename, 'r') as f:
-            gitlab_report = json.load(f)
-        return gitlab_report.get('vulnerabilities', [])
-    except FileNotFoundError:
-        print(f"No {filename} found, skipping...")
-        return []
+    return load_json_file(filename, key='vulnerabilities', missing_ok=True)
 
 def transform_to_asff(finding, product_name, region, aws_account):
     """Transform GitLab finding to ASFF format for Security Hub."""
     now = datetime.datetime.utcnow().isoformat() + 'Z'
-    
-    # Map GitLab severity to AWS Security Hub severity
-    severity_map = {
-        "Critical": "CRITICAL",
-        "High": "HIGH", 
-        "Medium": "MEDIUM",
-        "Low": "LOW",
-        "Info": "INFORMATIONAL"
-    }
-    
+
+    # Map GitLab severity to AWS Security Hub severity (see grc_utils.severity)
+    severity_map = GITLAB_SEVERITY_MAP
+
     return {
         "SchemaVersion": "2018-10-08",
         "Id": f"{product_name}-{finding.get('id', 'unknown')}",

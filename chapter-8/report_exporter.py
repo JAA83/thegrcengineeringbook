@@ -16,6 +16,12 @@ Key takeaways for beginners
 import pandas as pd
 from datetime import datetime
 import os
+import sys
+
+# Make the repository-level ``grc_utils`` package importable when this script is
+# run directly from inside the chapter directory.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from grc_utils import ensure_parent_dir
 
 def export_to_csv(df: pd.DataFrame, path: str, include_metadata: bool = True) -> None:
     """
@@ -23,13 +29,13 @@ def export_to_csv(df: pd.DataFrame, path: str, include_metadata: bool = True) ->
     """
     if df.empty:
         print(f"Warning: DataFrame is empty. Creating empty CSV at {path}")
-        os.makedirs(os.path.dirname(path) if os.path.dirname(path) else '.', exist_ok=True)
+        ensure_parent_dir(path)
         with open(path, 'w') as f:
             pass # create empty file
         return
     
     try:
-        os.makedirs(os.path.dirname(path) if os.path.dirname(path) else '.', exist_ok=True)
+        ensure_parent_dir(path)
         
         if include_metadata:
             with open(path, 'w', encoding='utf-8') as f:
@@ -59,7 +65,7 @@ def export_to_excel(df: pd.DataFrame, path: str, sheet_name: str = "Report") -> 
         return
 
     try:
-        os.makedirs(os.path.dirname(path) if os.path.dirname(path) else '.', exist_ok=True)
+        ensure_parent_dir(path)
 
         with pd.ExcelWriter(path, engine='xlsxwriter') as writer:
             df.to_excel(writer, sheet_name=sheet_name, index=False)

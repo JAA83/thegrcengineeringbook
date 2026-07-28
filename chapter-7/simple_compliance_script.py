@@ -1,4 +1,10 @@
-import json
+import os
+import sys
+
+# Make the repository-level ``grc_utils`` package importable when this script is
+# run directly from inside the chapter directory.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from grc_utils import load_json_file
 
 # Function to load bucket data from a JSON file
 def load_buckets(path):
@@ -6,8 +12,7 @@ def load_buckets(path):
     Reads a JSON file containing a list of bucket configurations
     and returns it as a Python list of dictionaries.
     """
-    with open(path) as f:
-        return json.load(f)
+    return load_json_file(path)
 
 # Function to check whether a bucket has server-side encryption enabled
 def check_encryption(bucket):
