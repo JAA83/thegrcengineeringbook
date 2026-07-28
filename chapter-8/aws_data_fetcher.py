@@ -19,9 +19,23 @@ All functions return plain Python data structures (lists / dicts) so that later
 chapters can transform or export them.
 """
 
-import boto3
-from botocore.exceptions import ClientError, NoCredentialsError
+import logging
 from datetime import datetime, timedelta
+
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError, ProfileNotFound
+
+logger = logging.getLogger(__name__)
+
+
+class EvidenceCollectionError(RuntimeError):
+    """Raised when evidence could not be collected from AWS.
+
+    Evidence collection failures must be loud. Returning an empty list on an
+    API error would look exactly like a clean account, and a compliance report
+    built on that assumption is worse than no report at all.
+    """
+
 
 def create_aws_session(profile_name=None, region_name='us-east-1'):
     """
@@ -36,7 +50,11 @@ def create_aws_session(profile_name=None, region_name='us-east-1'):
         region_name: AWS region to connect to (defaults to us-east-1)
     
     Returns:
-        boto3.Session object if successful, None if failed
+        boto3.Session object
+    
+    Raises:
+        EvidenceCollectionError: credentials are missing, invalid, or the
+            requested profile does not exist.
     """
     try:
         if profile_name:
@@ -49,12 +67,14 @@ def create_aws_session(profile_name=None, region_name='us-east-1'):
         session.client('sts').get_caller_identity()
         return session
     
-    except NoCredentialsError:
-        print("AWS credentials not found. Please configure your credentials.")
-        return None
-    except ClientError as e:
-        print(f"Error creating AWS session: {e}")
-        return None
+    except NoCredentialsError as e:
+        raise EvidenceCollectionError(
+            "AWS credentials not found. Please configure your credentials."
+        ) from e
+    except ProfileNotFound as e:
+        raise EvidenceCollectionError(f"AWS profile '{profile_name}' does not exist") from e
+    except (BotoCoreError, ClientError) as e:
+        raise EvidenceCollectionError(f"Error creating AWS session: {e}") from e
 
 def fetch_securityhub_failures(session, severity_labels):
     """
@@ -74,9 +94,11 @@ def fetch_securityhub_failures(session, severity_labels):
     try:
         for page in paginator.paginate(Filters=filters):
             findings.extend(page["Findings"])
-    except ClientError as e:
-        print(f"Error fetching Security Hub findings: {e}")
-        return []
+    except (BotoCoreError, ClientError) as e:
+        # Pagination may have failed halfway through, so `findings` is a
+        # partial result. Report how much we had, then fail.
+        logger.error("Security Hub pagination failed after %d findings", len(findings))
+        raise EvidenceCollectionError(f"Error fetching Security Hub findings: {e}") from e
     
     return findings
 
@@ -94,9 +116,11 @@ def fetch_config_noncompliance(session, rule_name):
             for evaluation in page["EvaluationResults"]:
                 if evaluation["ComplianceType"] == "NON_COMPLIANT":
                     results.append(evaluation)
-    except ClientError as e:
-        print(f"Error fetching Config compliance details for rule {rule_name}: {e}")
-        return []
+    except (BotoCoreError, ClientError) as e:
+        logger.error("Config pagination failed after %d results for rule %s", len(results), rule_name)
+        raise EvidenceCollectionError(
+            f"Error fetching Config compliance details for rule {rule_name}: {e}"
+        ) from e
 
     return results
 
@@ -123,17 +147,20 @@ def fetch_cloudtrail_events(session, lookup_attributes,
         ):
             events.extend(page["Events"])
                 
-    except ClientError as e:
-        print(f"Error fetching CloudTrail events: {e}")
-        return []
+    except (BotoCoreError, ClientError) as e:
+        logger.error("CloudTrail pagination failed after %d events", len(events))
+        raise EvidenceCollectionError(f"Error fetching CloudTrail events: {e}") from e
 
     return events
 
 if __name__ == '__main__':
-    # Example usage: Replace 'default' with your AWS CLI profile if needed
-    aws_session = create_aws_session(profile_name='default')
+    import sys
 
-    if aws_session:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+
+    try:
+        # Example usage: Replace 'default' with your AWS CLI profile if needed
+        aws_session = create_aws_session(profile_name='default')
         print("Successfully created AWS session.")
 
         # 1. Fetch HIGH and CRITICAL severity findings from Security Hub
@@ -152,3 +179,9 @@ if __name__ == '__main__':
         print("\nFetching 'CreateUser' events from the last 24 hours...")
         user_creation_events = fetch_cloudtrail_events(aws_session, [{'AttributeKey': 'EventName', 'AttributeValue': 'CreateUser'}])
         print(f"Found {len(user_creation_events)} 'CreateUser' events.")
+
+    except EvidenceCollectionError as e:
+        # Exit non-zero so a scheduled run or CI job treats this as a failure
+        # rather than as an account with nothing to report.
+        print(f"Evidence collection failed: {e}", file=sys.stderr)
+        sys.exit(1)

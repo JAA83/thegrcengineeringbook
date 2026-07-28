@@ -39,11 +39,21 @@ import os
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+
+class EvidenceCollectionError(RuntimeError):
+    """Raised when no usable evidence could be collected.
+
+    A report built from evidence we failed to fetch would tell auditors that
+    controls are untested when in reality we never looked, so this is fatal.
+    """
+
 class AuditReportGenerator:
     """Generates comprehensive SOC 2 audit reports from AWS Audit Manager evidence."""
     
     def __init__(self, region='us-east-1'):
         self.region = region
+        # Populated by collect_evidence_by_control with per-control failures.
+        self.collection_errors = []
         self.audit_manager = boto3.client('auditmanager', region_name=region)
         self.s3 = boto3.client('s3', region_name=region)
         self.ses = boto3.client('ses', region_name=region)
@@ -67,13 +77,21 @@ class AuditReportGenerator:
             raise
     
     def collect_evidence_by_control(self, control_sets):
-        """Collect the latest evidence for each SOC 2 control."""
+        """Collect the latest evidence for each SOC 2 control.
+
+        A control that cannot be read is recorded as an ERROR row (not as a
+        benign "no evidence" row) so the failure is visible in the workbook.
+        If every control fails we raise instead of shipping a hollow report.
+        """
         evidence_records = []
-        evidence_cutoff = datetime.utcnow() - timedelta(days=7)
+        evidence_cutoff = (datetime.utcnow() - timedelta(days=7)).date()
+        controls_seen = 0
+        self.collection_errors = []
         
         for cs in control_sets:
             logger.info(f"Processing control set: {cs.get('name')}")
             for control in cs.get('controls', []):
+                controls_seen += 1
                 try:
                     folders = self.audit_manager.get_evidence_folders_by_assessment_control(
                         assessmentId=self.assessment_id, controlSetId=cs['id'], controlId=control['id']
@@ -85,7 +103,7 @@ class AuditReportGenerator:
 
                     latest_evidence = []
                     for folder in folders:
-                        if datetime.strptime(folder['date'], '%Y-%m-%d') >= evidence_cutoff.date():
+                        if datetime.strptime(folder['date'], '%Y-%m-%d').date() >= evidence_cutoff:
                             items = self._fetch_evidence_items(cs['id'], control['id'], folder['id'])
                             latest_evidence.extend(self._process_evidence_items(items, cs, control, folder))
 
@@ -97,9 +115,22 @@ class AuditReportGenerator:
                     evidence_records.extend(latest_evidence)
 
                 except Exception as e:
-                    logger.warning(f"Error processing control {control['id']}: {e}")
-                    evidence_records.append(self._create_placeholder_record(cs, control, str(e)))
+                    logger.exception("Error processing control %s", control.get('id'))
+                    self.collection_errors.append(f"{control.get('id')}: {e}")
+                    evidence_records.append(self._create_error_record(cs, control, str(e)))
         
+        if controls_seen and len(self.collection_errors) == controls_seen:
+            raise EvidenceCollectionError(
+                f"Evidence collection failed for all {controls_seen} controls; "
+                f"first error: {self.collection_errors[0]}"
+            )
+
+        if self.collection_errors:
+            logger.error(
+                "Evidence collection failed for %d of %d controls",
+                len(self.collection_errors), controls_seen
+            )
+
         logger.info(f"Collected {len(evidence_records)} evidence records")
         return evidence_records
 
@@ -117,13 +148,12 @@ class AuditReportGenerator:
         return processed
 
     def _fetch_evidence_items(self, cs_id, ctrl_id, folder_id):
-        try:
-            return self.audit_manager.get_evidence_by_evidence_folder(
-                assessmentId=self.assessment_id, controlSetId=cs_id, evidenceFolderId=folder_id
-            ).get('evidence', [])
-        except Exception as e:
-            logger.warning(f"Error fetching evidence items: {e}")
-            return []
+        # Errors propagate to the per-control handler in
+        # collect_evidence_by_control; an empty list here would be read as
+        # "folder contains no evidence".
+        return self.audit_manager.get_evidence_by_evidence_folder(
+            assessmentId=self.assessment_id, controlSetId=cs_id, evidenceFolderId=folder_id
+        ).get('evidence', [])
 
     def _create_placeholder_record(self, cs, control, reason='No evidence found'):
         return {
@@ -131,6 +161,14 @@ class AuditReportGenerator:
             'EvidenceDate': 'No Evidence', 'EvidenceType': 'Manual Review Required',
             'ComplianceStatus': 'UNKNOWN', 'Finding': reason,
             'ResourceArn': 'N/A', 'Severity': 'LOW'
+        }
+
+    def _create_error_record(self, cs, control, reason):
+        return {
+            'ControlSetName': cs.get('name'), 'ControlId': control.get('id'), 'ControlName': control.get('name'),
+            'EvidenceDate': 'Collection Failed', 'EvidenceType': 'Manual Review Required',
+            'ComplianceStatus': 'ERROR', 'Finding': f"Evidence collection failed: {reason}",
+            'ResourceArn': 'N/A', 'Severity': 'HIGH'
         }
 
     def _determine_compliance_status(self, evidence):
@@ -163,10 +201,13 @@ class AuditReportGenerator:
         total = df['ControlId'].nunique()
         passed = df[df['ComplianceStatus'] == 'PASSED']['ControlId'].nunique()
         failed = df[df['ComplianceStatus'] == 'FAILED']['ControlId'].nunique()
+        errored = df[df['ComplianceStatus'] == 'ERROR']['ControlId'].nunique()
         rate = (passed / total * 100) if total > 0 else 0
         summary_df = pd.DataFrame({
-            'Metric': ['Total Controls', 'Passing', 'Failing', 'Compliance Rate (%)', 'Generated'],
-            'Value': [total, passed, failed, f"{rate:.1f}%", datetime.now().strftime('%Y-%m-%d %H:%M')]
+            'Metric': ['Total Controls', 'Passing', 'Failing', 'Collection Errors',
+                       'Compliance Rate (%)', 'Generated'],
+            'Value': [total, passed, failed, errored, f"{rate:.1f}%",
+                      datetime.now().strftime('%Y-%m-%d %H:%M')]
         })
         summary_df.to_excel(writer, sheet_name='Executive Summary', index=False)
 
@@ -177,7 +218,7 @@ class AuditReportGenerator:
         status_df.to_excel(writer, sheet_name='Control Status', index=False)
 
     def _create_failed_findings_sheet(self, df, writer):
-        failed_df = df[df['ComplianceStatus'].isin(['FAILED', 'WARNING'])].copy()
+        failed_df = df[df['ComplianceStatus'].isin(['FAILED', 'WARNING', 'ERROR'])].copy()
         if failed_df.empty:
             failed_df = pd.DataFrame([{'Status': 'No failed findings'}])
         else:
@@ -199,6 +240,14 @@ class AuditReportGenerator:
             Params={'Bucket': self.s3_bucket, 'Key': s3_key}, ExpiresIn=604800)
         subject = f"Weekly SOC 2 Audit Report - {datetime.now().strftime('%Y-%m-%d')}"
         body = f"The weekly SOC 2 compliance report is ready.\n\nDownload (expires in 7 days):\n{presigned_url}"
+        if self.collection_errors:
+            # Tell the reader the report is incomplete instead of letting them
+            # assume the missing controls simply had no evidence.
+            body += (
+                f"\n\nWARNING: evidence collection failed for "
+                f"{len(self.collection_errors)} control(s). See the "
+                "'Failed Findings' sheet for details."
+            )
         self.ses.send_email(
             Source=self.sender_email,
             Destination={'ToAddresses': self.report_recipients},
@@ -222,7 +271,17 @@ def lambda_handler(event, context):
         report = generator.generate_excel_report(evidence)
         s3_key = generator.store_report_in_s3(report)
         generator.send_notification(s3_key)
-        return {'statusCode': 200, 'body': json.dumps({'message': 'Report generated successfully'})}
-    except Exception as e:
-        logger.error(f"Failed to generate report: {e}")
-        return {'statusCode': 500, 'body': json.dumps({'error': str(e)})}
+        return {
+            'statusCode': 200,
+            'body': json.dumps({
+                'message': 'Report generated successfully',
+                's3Key': s3_key,
+                'controlsWithCollectionErrors': len(generator.collection_errors)
+            })
+        }
+    except Exception:
+        # Re-raise: a scheduled Lambda that returns a 500 body still counts as
+        # a successful invocation, so no alarm fires and nobody notices that
+        # the auditors never got their report.
+        logger.exception("Failed to generate report")
+        raise

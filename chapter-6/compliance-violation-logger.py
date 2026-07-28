@@ -1,10 +1,30 @@
 import json
-import boto3
+import logging
+import os
 from datetime import datetime
+
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# The SNS topic that receives high-severity alerts. Set this in the Lambda
+# function's environment variables when you deploy.
+ALERT_TOPIC_ARN_ENV_VAR = "ALERT_TOPIC_ARN"
+
+
+class NotificationError(RuntimeError):
+    """Raised when a high-severity violation could not be announced."""
+
 
 def lambda_handler(event, context):
     """
-    Log compliance violations and send notifications
+    Log compliance violations and send notifications.
+
+    Any failure to notify is re-raised so that Lambda marks the invocation as
+    failed. A silently dropped alert is worse than a noisy one: the EventBridge
+    retry policy and your Lambda error alarms only fire on real failures.
     """
     # Extract violation details from the event
     violation_type = event.get('detail', {}).get('configRuleName', 'unknown')
@@ -23,11 +43,18 @@ def lambda_handler(event, context):
     }
     
     # Log the violation (appears in CloudWatch Logs)
-    print(f"COMPLIANCE VIOLATION: {json.dumps(log_entry)}")
+    logger.info("COMPLIANCE VIOLATION: %s", json.dumps(log_entry))
     
     # Send notification for high-severity violations
     if log_entry['severity'] == 'HIGH':
-        send_notification(log_entry)
+        try:
+            send_notification(log_entry)
+        except (BotoCoreError, ClientError) as e:
+            logger.exception("Failed to publish alert for %s", resource_id)
+            raise NotificationError(
+                f"Could not notify on high-severity violation {violation_type} "
+                f"for resource {resource_id}"
+            ) from e
     
     return {
         'statusCode': 200,
@@ -48,6 +75,12 @@ def determine_severity(violation_type):
 
 def send_notification(log_entry):
     """Send SNS notification for high-severity violations"""
+    topic_arn = os.environ.get(ALERT_TOPIC_ARN_ENV_VAR)
+    if not topic_arn:
+        raise NotificationError(
+            f"{ALERT_TOPIC_ARN_ENV_VAR} is not set; cannot alert on high-severity violations"
+        )
+
     sns = boto3.client('sns')
     
     message = f"""
@@ -59,9 +92,8 @@ def send_notification(log_entry):
     Time: {log_entry['timestamp']}
     """
     
-    # Note: You will need to replace this ARN with the ARN of your SNS topic.
     sns.publish(
-        TopicArn='arn:aws:sns:us-east-1:123456789012:compliance-alerts',
+        TopicArn=topic_arn,
         Message=message,
         Subject="AWS Compliance Alert - Immediate Action Required"
     )

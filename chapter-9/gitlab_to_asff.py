@@ -33,20 +33,42 @@ For beginners: don’t worry if ASFF looks overwhelming. The
 you only need to supply a few high-level parameters.
 """
 
-import json
-import boto3
 import datetime
+import json
 import os
+import sys
+
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
+
+
+class FindingImportError(RuntimeError):
+    """Raised when findings could not be read or imported."""
+
 
 def load_gitlab_findings(filename):
-    """Load GitLab security scan results from JSON report file."""
+    """Load GitLab security scan results from JSON report file.
+
+    Returns (findings, found) where `found` is False when the report file does
+    not exist. A missing artifact is a pipeline configuration problem, not an
+    all-clear, so the caller decides what to do about it.
+
+    Raises:
+        FindingImportError: the report exists but cannot be parsed.
+    """
+    if not os.path.exists(filename):
+        print(f"No {filename} found, skipping...")
+        return [], False
+
     try:
         with open(filename, 'r') as f:
             gitlab_report = json.load(f)
-        return gitlab_report.get('vulnerabilities', [])
-    except FileNotFoundError:
-        print(f"No {filename} found, skipping...")
-        return []
+    except json.JSONDecodeError as e:
+        raise FindingImportError(f"{filename} is not valid JSON: {e}") from e
+    except OSError as e:
+        raise FindingImportError(f"Could not read {filename}: {e}") from e
+
+    return gitlab_report.get('vulnerabilities', []), True
 
 def transform_to_asff(finding, product_name, region, aws_account):
     """Transform GitLab finding to ASFF format for Security Hub."""
@@ -89,7 +111,13 @@ def transform_to_asff(finding, product_name, region, aws_account):
     }
 
 def send_to_security_hub(asff_findings, region='us-east-1'):
-    """Send ASFF findings to AWS Security Hub."""
+    """Send ASFF findings to AWS Security Hub.
+
+    Raises:
+        FindingImportError: a batch call failed, or Security Hub rejected any
+            individual finding. Rejected findings never reach the security
+            team, so they must not be reported as a successful import.
+    """
     if not asff_findings:
         print("No findings to send to Security Hub")
         return
@@ -98,12 +126,29 @@ def send_to_security_hub(asff_findings, region='us-east-1'):
     
     # Security Hub accepts max 100 findings per batch
     batch_size = 100
+    failures = []
     for i in range(0, len(asff_findings), batch_size):
         batch = asff_findings[i:i + batch_size]
-        response = sh_client.batch_import_findings(Findings=batch)
-        print(f"Sent batch {i//batch_size + 1}: {response['SuccessCount']} successful, {response['FailureCount']} failed")
+        try:
+            response = sh_client.batch_import_findings(Findings=batch)
+        except (BotoCoreError, ClientError) as e:
+            raise FindingImportError(
+                f"Batch {i//batch_size + 1} of {len(batch)} findings could not be imported: {e}"
+            ) from e
 
-if __name__ == "__main__":
+        print(f"Sent batch {i//batch_size + 1}: {response['SuccessCount']} successful, {response['FailureCount']} failed")
+        failures.extend(response.get('FailedFindings', []))
+
+    if failures:
+        details = ", ".join(
+            f"{f.get('Id', 'unknown')}: {f.get('ErrorMessage', 'no error message')}"
+            for f in failures[:5]
+        )
+        raise FindingImportError(
+            f"Security Hub rejected {len(failures)} of {len(asff_findings)} findings ({details})"
+        )
+
+def main():
     # These would be passed as environment variables in a real CI/CD pipeline
     region = os.environ.get('AWS_DEFAULT_REGION', 'us-east-1')
     aws_account = os.environ.get('AWS_ACCOUNT_ID', '123456789012')  # Replace with your AWS Account ID
@@ -113,8 +158,17 @@ if __name__ == "__main__":
     dast_report_file = 'gl-dast-report.json'
 
     # Load and transform SAST findings
-    sast_findings = load_gitlab_findings(sast_report_file)
-    dast_findings = load_gitlab_findings(dast_report_file)
+    sast_findings, sast_found = load_gitlab_findings(sast_report_file)
+    dast_findings, dast_found = load_gitlab_findings(dast_report_file)
+
+    # Neither artifact exists: the scan stages did not run or their artifacts
+    # were not passed to this job. Fail the pipeline rather than printing a
+    # reassuring "no findings".
+    if not sast_found and not dast_found:
+        raise FindingImportError(
+            f"Neither {sast_report_file} nor {dast_report_file} was found; "
+            "check that the scan stages ran and published their artifacts"
+        )
     
     all_findings_asff = []
     
@@ -129,3 +183,10 @@ if __name__ == "__main__":
         print(f"Successfully processed {len(all_findings_asff)} security findings")
     else:
         print("No security findings detected in scans")
+
+if __name__ == "__main__":
+    try:
+        main()
+    except FindingImportError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
