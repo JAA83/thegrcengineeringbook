@@ -1,9 +1,19 @@
 # This is an example of an IAM Role for a Lambda function.
-# It grants basic execution permissions and allows the function to publish to SNS,
-# put objects in S3, and put evaluations in AWS Config.
+# It grants basic execution permissions and allows the function to publish to a
+# specific SNS topic, put objects in a specific S3 bucket, and put evaluations
+# in AWS Config. Permissions are scoped to specific resources to follow the
+# principle of least privilege.
 
 AWSTemplateFormatVersion: '2010-09-09'
 Description: IAM Role for GRC automation Lambda functions.
+
+Parameters:
+  ReportBucketName:
+    Type: String
+    Description: The S3 bucket the Lambda function is allowed to write objects to.
+  AlertTopicArn:
+    Type: String
+    Description: The ARN of the SNS topic the Lambda function is allowed to publish to.
 
 Resources:
   LambdaExecutionRole:
@@ -23,10 +33,20 @@ Resources:
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
+              # Scope object writes to a single bucket. s3:PutObjectAcl is
+              # intentionally omitted: it can be used to make objects public and
+              # is not required to store compliance reports.
               - Effect: Allow
                 Action:
                   - s3:PutObject
-                  - s3:PutObjectAcl
+                Resource: !Sub "arn:aws:s3:::${ReportBucketName}/*"
+              - Effect: Allow
+                Action:
                   - sns:Publish
+                Resource: !Ref AlertTopicArn
+              # config:PutEvaluations does not support resource-level
+              # permissions, so a wildcard resource is required here.
+              - Effect: Allow
+                Action:
                   - config:PutEvaluations
                 Resource: '*'
