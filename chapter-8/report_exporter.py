@@ -13,18 +13,30 @@ Key takeaways for beginners
   quickly verify freshness and completeness.
 """
 
-import pandas as pd
-from datetime import datetime
+import logging
 import os
+from datetime import datetime
+
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+
+class ExportError(RuntimeError):
+    """Raised when a report could not be written to disk.
+
+    A failed export that only prints a message leaves the caller believing the
+    auditor has a report when no usable file exists.
+    """
 
 def export_to_csv(df: pd.DataFrame, path: str, include_metadata: bool = True) -> None:
     """
     Exports DataFrame to CSV with proper formatting for auditor consumption.
     """
     if df.empty:
-        print(f"Warning: DataFrame is empty. Creating empty CSV at {path}")
+        logger.warning("DataFrame is empty. Creating empty CSV at %s", path)
         os.makedirs(os.path.dirname(path) if os.path.dirname(path) else '.', exist_ok=True)
-        with open(path, 'w') as f:
+        with open(path, 'w'):
             pass # create empty file
         return
     
@@ -46,8 +58,9 @@ def export_to_csv(df: pd.DataFrame, path: str, include_metadata: bool = True) ->
         file_size = os.path.getsize(path) / 1024
         print(f"✅ Exported {len(df):,} rows to {path} ({file_size:.1f} KB)")
         
-    except Exception as e:
-        print(f"❌ Error exporting to CSV: {e}")
+    except OSError as e:
+        logger.exception("CSV export to %s failed", path)
+        raise ExportError(f"Error exporting to CSV at {path}: {e}") from e
 
 def export_to_excel(df: pd.DataFrame, path: str, sheet_name: str = "Report") -> None:
     """
@@ -55,8 +68,7 @@ def export_to_excel(df: pd.DataFrame, path: str, sheet_name: str = "Report") -> 
     Requires `pip install xlsxwriter`.
     """
     if df.empty:
-        print(f"Warning: DataFrame is empty. Cannot create Excel file at {path}")
-        return
+        raise ExportError(f"DataFrame is empty. Cannot create Excel file at {path}")
 
     try:
         os.makedirs(os.path.dirname(path) if os.path.dirname(path) else '.', exist_ok=True)
@@ -85,5 +97,6 @@ def export_to_excel(df: pd.DataFrame, path: str, sheet_name: str = "Report") -> 
         file_size = os.path.getsize(path) / 1024
         print(f"✅ Exported {len(df):,} rows to {path} ({file_size:.1f} KB)")
 
-    except Exception as e:
-        print(f"❌ Error exporting to Excel: {e}")
+    except (OSError, ValueError) as e:
+        logger.exception("Excel export to %s failed", path)
+        raise ExportError(f"Error exporting to Excel at {path}: {e}") from e

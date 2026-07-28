@@ -16,8 +16,20 @@ What beginners should know
   structures returned by AWS APIs.
 """
 
+import logging
+
 import pandas as pd
-from datetime import datetime
+
+logger = logging.getLogger(__name__)
+
+
+class TransformationError(RuntimeError):
+    """Raised when evidence could not be reshaped.
+
+    Swallowing a transformation error and returning an empty (or unmodified)
+    DataFrame drops evidence without anyone noticing, so every failure here is
+    logged and re-raised for the caller to handle.
+    """
 
 def findings_to_dataframe(findings: list[dict]) -> pd.DataFrame:
     """
@@ -52,8 +64,8 @@ def findings_to_dataframe(findings: list[dict]) -> pd.DataFrame:
         return df
         
     except Exception as e:
-        print(f"Error processing findings to DataFrame: {e}")
-        return pd.DataFrame()
+        logger.exception("Failed to normalize %d findings", len(findings))
+        raise TransformationError(f"Error processing findings to DataFrame: {e}") from e
 
 def expand_resources(df: pd.DataFrame) -> pd.DataFrame:
     """
@@ -79,8 +91,8 @@ def expand_resources(df: pd.DataFrame) -> pd.DataFrame:
         return result
         
     except Exception as e:
-        print(f"Error expanding resources: {e}")
-        return df
+        logger.exception("Failed to expand the Resources column")
+        raise TransformationError(f"Error expanding resources: {e}") from e
 
 def add_business_logic_columns(df: pd.DataFrame) -> pd.DataFrame:
     """
@@ -125,8 +137,10 @@ def add_business_logic_columns(df: pd.DataFrame) -> pd.DataFrame:
         return df
         
     except Exception as e:
-        print(f"Error adding business logic columns: {e}")
-        return df
+        # Returning the input DataFrame here would hide the fact that SLA and
+        # ownership columns are missing from every downstream report.
+        logger.exception("Failed to add business logic columns")
+        raise TransformationError(f"Error adding business logic columns: {e}") from e
 
 def extract_tag_value(tags_dict: dict, possible_keys: list[str]) -> str:
     """
