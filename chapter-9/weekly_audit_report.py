@@ -34,6 +34,12 @@ from datetime import datetime, timedelta
 from io import BytesIO
 import logging
 import os
+import sys
+
+# Make the repository-level ``grc_utils`` package importable when this script is
+# run directly from inside the chapter directory.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from grc_utils import severity_rank
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -181,8 +187,9 @@ class AuditReportGenerator:
         if failed_df.empty:
             failed_df = pd.DataFrame([{'Status': 'No failed findings'}])
         else:
-            sev_order = {'CRITICAL': 0, 'HIGH': 1, 'MEDIUM': 2, 'LOW': 3}
-            failed_df['SevSort'] = failed_df['Severity'].map(sev_order)
+            # Sort most-severe first: negate the shared rank so CRITICAL (4)
+            # comes before LOW (1).
+            failed_df['SevSort'] = failed_df['Severity'].map(lambda s: -severity_rank(s))
             failed_df = failed_df.sort_values('SevSort')
         failed_df.to_excel(writer, sheet_name='Failed Findings', index=False)
 

@@ -19,42 +19,15 @@ All functions return plain Python data structures (lists / dicts) so that later
 chapters can transform or export them.
 """
 
-import boto3
-from botocore.exceptions import ClientError, NoCredentialsError
+import os
+import sys
+from botocore.exceptions import ClientError
 from datetime import datetime, timedelta
 
-def create_aws_session(profile_name=None, region_name='us-east-1'):
-    """
-    Create an AWS session with optional profile and region.
-    
-    AWS sessions encapsulate your credentials and configuration,
-    allowing you to make API calls to AWS services. This function
-    creates a session and tests it to ensure credentials are valid.
-    
-    Args:
-        profile_name: AWS CLI profile name (None for default profile)
-        region_name: AWS region to connect to (defaults to us-east-1)
-    
-    Returns:
-        boto3.Session object if successful, None if failed
-    """
-    try:
-        if profile_name:
-            session = boto3.Session(profile_name=profile_name, region_name=region_name)
-        else:
-            session = boto3.Session(region_name=region_name)
-        
-        # Test the session by calling AWS STS (Security Token Service)
-        # This verifies our credentials work without doing anything destructive
-        session.client('sts').get_caller_identity()
-        return session
-    
-    except NoCredentialsError:
-        print("AWS credentials not found. Please configure your credentials.")
-        return None
-    except ClientError as e:
-        print(f"Error creating AWS session: {e}")
-        return None
+# Make the repository-level ``grc_utils`` package importable when this script is
+# run directly from inside the chapter directory.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from grc_utils import create_aws_session  # noqa: F401  (re-exported for callers)
 
 def fetch_securityhub_failures(session, severity_labels):
     """
